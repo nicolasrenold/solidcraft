@@ -108,10 +108,9 @@ thread_local! {
     static COMB_OPTIONS: Cell<CombOptions> = const { Cell::new(CombOptions::DEFAULT) };
     /// The points that snap lined the cursor up with, and where it went (#7828).
     static LINED: RefCell<Option<(Vec2, Vec<Lined>)>> = const { RefCell::new(None) };
-    /// The drawing tool's points so far, whether it is the Line tool, and whether it is the
-    /// 3-Point Arc waiting for its third point, from the last hover: a click takes the tool out of
-    /// the app while it runs, and must place what the hover showed.
-    static TOOL: RefCell<(Vec<Vec2>, bool, bool)> = const { RefCell::new((Vec::new(), true, false)) };
+    /// The drawing tool as the last hover saw it: a click takes the tool out of the app while it
+    /// runs, and must place what the hover showed.
+    static TOOL: RefCell<HoverTool> = const { RefCell::new(HoverTool::LINE) };
     /// The image file a Canvas or Decal tool places.
     static IMAGE: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The link the Repair Link tool gives a new source.
@@ -766,6 +765,49 @@ fn add_constraints_at_point(
     }
 }
 
+/// What `refine_snap` needs of the drawing tool, kept from the last hover for the click.
+#[derive(Clone)]
+struct HoverTool {
+    /// The points placed so far.
+    pts: Vec<Vec2>,
+    /// The Line tool.
+    is_line: bool,
+    /// The 3-Point Arc.
+    is_three_point_arc: bool,
+    /// The next click places a point the tool keeps where it was snapped (see
+    /// [`holds_point_on_extension`]), so it may take a slanted line's extension.
+    holds_point: bool,
+}
+
+impl HoverTool {
+    /// The Line tool before its first click, as when nothing has been hovered yet.
+    const LINE: Self = Self { pts: Vec::new(), is_line: true, is_three_point_arc: false, holds_point: true };
+
+    fn of(t: &Tool) -> Self {
+        Self {
+            pts: t.pts.iter().map(|p| p.0).collect(),
+            is_line: t.cmd == "sketch.line",
+            is_three_point_arc: t.cmd == "sketch.arc.three_point",
+            holds_point: holds_point_on_extension(t),
+        }
+    }
+}
+
+/// Whether the tool's next click places a point of the shape that the tool keeps where it was
+/// snapped (its snap argument goes to the command as the point), so a slanted line's extension
+/// can hold it on that line (`sketch_extension_snap`): a sketch point, the Line tool's first
+/// point, a rectangle's corners or centre, a circle's or centre-point arc's centre, an edge-centre
+/// rectangle's middle, and a 3-Point Arc's ends. Not a click that gives a radius, a size, a sweep
+/// or a point the shape only passes through, and not the Line tool's later points, which take
+/// the Line tool's own extension.
+pub(crate) fn holds_point_on_extension(t: &Tool) -> bool {
+    matches!(
+        (t.cmd, t.pts.len()),
+        ("sketch.point" | "sketch.line" | "sketch.circle.center" | "sketch.arc.center_point" | "sketch.rectangle.edge_center", 0)
+            | ("sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.arc.three_point", 0 | 1)
+    )
+}
+
 /// Forget any pending snap badge, alignment guide, and line-tool inference.
 pub(crate) fn clear_snap() {
     crate::inference::clear();
@@ -796,19 +838,27 @@ pub fn refine_snap(
     let tol = 7.0 * px;
     // The tool's points and kind (a click takes the tool out of the app while it runs, so the
     // last hover's are kept: a rectangle's click takes no Line tool inference its hover didn't).
-    let (own, line_tool, arc_tool) = match app.tool.as_ref() {
+    let tool = match app.tool.as_ref() {
         Some(t) => {
-            let own: (Vec<Vec2>, bool, bool) = (t.pts.iter().map(|p| p.0).collect(), t.cmd == "sketch.line", t.cmd == "sketch.arc.three_point");
-            TOOL.with(|c| *c.borrow_mut() = own.clone());
-            own
+            let tool = HoverTool::of(t);
+            TOOL.with(|c| *c.borrow_mut() = tool.clone());
+            tool
         }
         None => TOOL.with(|c| c.borrow().clone()),
     };
-    // With `sketch_align_points` off, a click takes the Line tool's inferences, as before.
+    let (own, is_line_tool) = (&tool.pts, tool.is_line);
+    // With `sketch_extension_snap` on, the point this click places may take a slanted line's
+    // extension and be held on that line (only slanted lines: lining up with a horizontal or
+    // vertical line's end is point alignment's, and a rectangle's corners are already level and
+    // plumb with each other). Off (the default), no such point takes one, as before.
+    let extension_snap = app.preferences.sketch_extension_snap && tool.holds_point;
+    // With `sketch_align_points` off, a click takes the Line tool's inferences, as before, unless
+    // its point takes a line's extension: then it takes what its hover showed.
     // The 3-Point Arc takes none of them, on hover or on click, when its tangent snap is on (#20719).
-    let arc_snap = arc_tool && app.preferences.sketch_arc_tangent_snap;
-    let line_tool = if app.preferences.sketch_align_points { line_tool } else { app.tool.as_ref().is_none_or(|t| t.cmd == "sketch.line") };
-    let line_tool = line_tool && !arc_snap;
+    let arc_snap = tool.is_three_point_arc && app.preferences.sketch_arc_tangent_snap;
+    let use_line_inferences =
+        if app.preferences.sketch_align_points || extension_snap { is_line_tool } else { app.tool.as_ref().is_none_or(|t| t.cmd == "sketch.line") };
+    let use_line_inferences = use_line_inferences && !arc_snap;
     let prev = own.last().copied();
     let mid_only = crate::tool_modifiers::target_midpoint();
     // Shift midpoint mode: widen the midpoint capture a little and skip other inferences.
@@ -822,7 +872,7 @@ pub fn refine_snap(
     let mut targets: Vec<(Option<String>, Vec2)> = Vec::new();
     if align_points {
         targets.extend(app.viewport.tracking.line_midpoints(sk).into_iter().map(|(line, at)| (Some(format!("mid:{line}")), at)));
-        targets.extend(align_targets(proj, sk, plane, &own));
+        targets.extend(align_targets(proj, sk, plane, own));
     }
     let mut lined = Vec::new();
 
@@ -893,7 +943,7 @@ pub fn refine_snap(
     }
     if locked.is_none()
         && !mid_only
-        && line_tool
+        && use_line_inferences
         && let Some(pr) = prev
     {
         if let Some(i) = crate::inference::tangent(sk, pr, lp, tol) {
@@ -975,7 +1025,7 @@ pub fn refine_snap(
             sk,
             prev,
             &targets,
-            line_tool,
+            use_line_inferences,
             mid_only,
             align_points && !has_crossing && !arc_locked,
             allow_lined,
@@ -1017,7 +1067,7 @@ pub fn refine_snap(
         }
     }
 
-    let axis_from_prev = (!mid_only && line_tool).then_some(prev).flatten().and_then(|pr| {
+    let axis_from_prev = (!mid_only && use_line_inferences).then_some(prev).flatten().and_then(|pr| {
         let (dx, dy) = ((lp.x - pr.x).abs(), (lp.y - pr.y).abs());
         if dy < tol && dx > tol {
             Some(("H", pr, Vec2::X))
@@ -1029,7 +1079,7 @@ pub fn refine_snap(
     });
 
     let (dir_inf, ext_cand) = if !mid_only
-        && line_tool
+        && use_line_inferences
         && let Some(pr) = prev
     {
         let d = crate::inference::tangent(sk, pr, lp, tol)
@@ -1038,11 +1088,18 @@ pub fn refine_snap(
         let e = crate::inference::extension(sk, pr, lp, tol);
         crate::inference::clear();
         (d, e)
+    } else if !mid_only && extension_snap {
+        // A point the tool keeps where it was snapped (the Line tool's first, a sketch point, a
+        // corner, a centre) takes a slanted line's extension too, and is kept on that line.
+        let e = crate::inference::point_extension(sk, lp, tol);
+        crate::inference::clear();
+        (None, e)
     } else {
         (None, None)
     };
     let dir_line = dir_inf.as_ref().and_then(|i| prev.and_then(|pr| crate::inference::direction_line(sk, pr, i)));
-    let ext_line = ext_cand.as_ref().and_then(|i| prev.and_then(|pr| crate::inference::direction_line(sk, pr, i)));
+    // An extension's line is its own: it needs no previous point.
+    let ext_line = ext_cand.as_ref().and_then(|i| crate::inference::direction_line(sk, prev.unwrap_or(i.at), i));
     let (level, plumb) = if !mid_only && align_points { line_up(&targets, lp, tol) } else { (None, None) };
     let align_with_line = |origin: Vec2, dir: Vec2, require_forward: bool| -> Option<(Vec2, Lined, &'static str)> {
         [
@@ -1065,7 +1122,7 @@ pub fn refine_snap(
             state.push_label(axis_label);
             state.push_label("On");
             state.push_curve(cid.clone());
-            add_constraints_at_point(sk, prev, &targets, line_tool, mid_only, align_points, true, q, &mut state, &mut lined);
+            add_constraints_at_point(sk, prev, &targets, use_line_inferences, mid_only, align_points, true, q, &mut state, &mut lined);
             return finish(state, lined, Some(format!("on:{cid}:{},{}", q.x, q.y)));
         }
         if let (Some(mut inf), Some((origin, dir))) = (dir_inf.clone(), dir_line)
@@ -1080,10 +1137,13 @@ pub fn refine_snap(
             crate::inference::set_pending(inf);
             state.push_label("On");
             state.push_curve(cid.clone());
-            add_constraints_at_point(sk, prev, &targets, line_tool, mid_only, align_points, true, q, &mut state, &mut lined);
+            add_constraints_at_point(sk, prev, &targets, use_line_inferences, mid_only, align_points, true, q, &mut state, &mut lined);
             return finish(state, lined, Some(format!("on:{cid}:{},{}", q.x, q.y)));
         }
+        // The Line tool's end only: a point placed on its own is held on one curve by its click,
+        // so where a curve crosses an extension it takes the curve.
         if let (Some(mut ext), Some((origin, dir))) = (ext_cand.clone(), ext_line)
+            && ext.arg.is_none()
             && ext.curve != cid
             && let Some(q) = solidcraft_engine::sketch::intersect_curve_with_line(sk, ci, origin, dir, lp, tol * 1.4)
             && (q - origin).dot(dir) > 1e-6
@@ -1096,7 +1156,7 @@ pub fn refine_snap(
             crate::inference::set_pending(ext);
             state.push_label("On");
             state.push_curve(cid.clone());
-            add_constraints_at_point(sk, prev, &targets, line_tool, mid_only, align_points, true, q, &mut state, &mut lined);
+            add_constraints_at_point(sk, prev, &targets, use_line_inferences, mid_only, align_points, true, q, &mut state, &mut lined);
             return finish(state, lined, Some(format!("on:{cid}:{},{}", q.x, q.y)));
         }
         let align_hit = [
@@ -1117,13 +1177,13 @@ pub fn refine_snap(
             lined.push(l);
             state.push_label("On");
             state.push_curve(cid.clone());
-            add_constraints_at_point(sk, prev, &targets, line_tool, mid_only, align_points, true, q, &mut state, &mut lined);
+            add_constraints_at_point(sk, prev, &targets, use_line_inferences, mid_only, align_points, true, q, &mut state, &mut lined);
             return finish(state, lined, Some(format!("on:{cid}:{},{}", q.x, q.y)));
         }
         let mut state = SnapState::new(q_on);
         state.push_label("On");
         state.push_curve(cid.clone());
-        add_constraints_at_point(sk, prev, &targets, line_tool, mid_only, align_points, true, q_on, &mut state, &mut lined);
+        add_constraints_at_point(sk, prev, &targets, use_line_inferences, mid_only, align_points, true, q_on, &mut state, &mut lined);
         return finish(state, lined, Some(format!("on:{cid}:{},{}", q_on.x, q_on.y)));
     }
 
@@ -1138,7 +1198,7 @@ pub fn refine_snap(
             state.push_label(ext.label());
             state.push_curve(ext.curve.clone());
             crate::inference::set_pending(ext);
-            add_constraints_at_point(sk, prev, &targets, line_tool, mid_only, align_points, true, q, &mut state, &mut lined);
+            add_constraints_at_point(sk, prev, &targets, use_line_inferences, mid_only, align_points, true, q, &mut state, &mut lined);
             return finish(state, lined, None);
         }
         let p = match (axis_label, plumb.as_ref(), level.as_ref()) {
@@ -1162,7 +1222,7 @@ pub fn refine_snap(
             state.push_point(l.at);
             lined.push(l);
         }
-        add_constraints_at_point(sk, prev, &targets, line_tool, mid_only, align_points, true, p, &mut state, &mut lined);
+        add_constraints_at_point(sk, prev, &targets, use_line_inferences, mid_only, align_points, true, p, &mut state, &mut lined);
         return finish(state, lined, None);
     }
 
@@ -1198,7 +1258,7 @@ pub fn refine_snap(
             state.push_point(l.at);
             lined.push(l);
         }
-        add_constraints_at_point(sk, prev, &targets, line_tool, mid_only, align_points, true, p, &mut state, &mut lined);
+        add_constraints_at_point(sk, prev, &targets, use_line_inferences, mid_only, align_points, true, p, &mut state, &mut lined);
         return finish(state, lined, arg);
     }
 
@@ -1211,6 +1271,8 @@ pub fn refine_snap(
             }
             None => (ext.at, None),
         };
+        // A point held on the line goes where the alignment moved it.
+        ext.arg = ext.arg.as_ref().map(|_| crate::inference::on_arg(&ext.curve, p));
         let arg = ext.arg.clone();
         let mut state = SnapState::new(p);
         state.push_label(ext.label());
@@ -1221,7 +1283,7 @@ pub fn refine_snap(
             state.push_point(l.at);
             lined.push(l);
         }
-        add_constraints_at_point(sk, prev, &targets, line_tool, mid_only, align_points, true, p, &mut state, &mut lined);
+        add_constraints_at_point(sk, prev, &targets, use_line_inferences, mid_only, align_points, true, p, &mut state, &mut lined);
         return finish(state, lined, arg);
     }
 
@@ -3423,6 +3485,299 @@ mod glyph_zoom_tests {
         let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
         assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Perpendicular { .. })), "Perpendicular missing");
         assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PointOnCurve { .. })), "PointOnCurve missing");
+    }
+
+    /// A sketch with the diagonal line l1 from [0, 0] to [10, 10], seen from the top, with
+    /// `sketch_extension_snap` turned on through `ui.prefs` (it is off by default).
+    fn diagonal_line_harness() -> crate::scenario::Harness {
+        let mut h = diagonal_line_harness_with_default_prefs();
+        h.call("ui.prefs", serde_json::json!({"sketch_extension_snap": true}));
+        assert!(h.app.preferences.sketch_extension_snap);
+        h
+    }
+
+    /// The same sketch with the preferences as they ship: `sketch_extension_snap` off.
+    fn diagonal_line_harness_with_default_prefs() -> crate::scenario::Harness {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        assert!(!h.app.preferences.sketch_extension_snap, "off unless turned on");
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        // Not joined to the origin, so the sketch starts with no constraint.
+        h.app.run("sketch.line", json!({"points": [[0, 0], [10, 10]], "infer": false, "connect": false})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.settle();
+        h
+    }
+
+    /// The active sketch's constraints by kind (`PointOnCurve`, not its shown name), and (point
+    /// position, curve id) of each point held on a curve.
+    fn constraint_kinds(h: &crate::scenario::Harness) -> (Vec<String>, Vec<(solidcore_record::Vec2, String)>) {
+        use solidcraft_engine::sketch::ConstraintKind;
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        let on = sk
+            .constraints
+            .iter()
+            .filter_map(|c| match c.kind {
+                ConstraintKind::PointOnCurve { p, c } => Some((sk.points[p].pos, sk.curves[c].id.clone())),
+                _ => None,
+            })
+            .collect();
+        let kind = |k: &ConstraintKind| format!("{k:?}").split([' ', '{']).next().unwrap_or_default().to_string();
+        (sk.constraints.iter().map(|c| kind(&c.kind)).collect(), on)
+    }
+
+    /// Whether a point held on l1 sits at `at`.
+    fn held_on_l1_at(on: &[(solidcore_record::Vec2, String)], at: [f64; 2]) -> bool {
+        on.iter().any(|(p, c)| c == "l1" && (p.x - at[0]).abs() < 1e-4 && (p.y - at[1]).abs() < 1e-4)
+    }
+
+    #[test]
+    fn a_sketch_point_placed_on_a_lines_extension_stays_on_that_line() {
+        use serde_json::json;
+        use solidcraft_engine::geom::prelude::*;
+        let mut h = diagonal_line_harness();
+        h.step(&json!({"start": "sketch.point"})).unwrap();
+        h.step(&json!({"move": {"sketch": [20.1, 19.9]}})).unwrap();
+        h.frames(2);
+        assert_eq!(super::current_snap_labels(), vec!["Ext"]);
+        // The dashed guide runs from l1's end to the point.
+        let guide = crate::inference::current().expect("extension pending").guide;
+        assert!(guide.0.dist(solidcore_record::Vec2::new(10.0, 10.0)) < 1e-9 && guide.1.dist(solidcore_record::Vec2::new(20.0, 20.0)) < 1e-9);
+        h.step(&json!({"click": {"sketch": [20.1, 19.9]}})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+
+        let (kinds, on) = constraint_kinds(&h);
+        assert_eq!(kinds, vec!["PointOnCurve"], "one point-on-line constraint");
+        assert!(held_on_l1_at(&on, [20.0, 20.0]), "the point sits on l1's extension: {on:?}");
+    }
+
+    #[test]
+    fn a_rectangles_corners_on_lines_extensions_stay_on_them() {
+        use serde_json::json;
+        let mut h = diagonal_line_harness();
+        // A steeper line l2, so the rectangle is not drawn as a square (which drops its snaps).
+        h.app.run("sketch.line", json!({"points": [[40, 0], [45, 10]], "infer": false, "connect": false})).unwrap();
+        h.settle();
+        // The first corner beyond l1's start, the second beyond l2's end, each on its line.
+        h.step(&json!({"start": "sketch.rectangle.two_point"})).unwrap();
+        h.step(&json!({"move": {"sketch": [-10.1, -9.9]}})).unwrap();
+        h.frames(2);
+        assert_eq!(super::current_snap_labels(), vec!["Ext"]);
+        h.step(&json!({"click": {"sketch": [-10.1, -9.9]}})).unwrap();
+        h.step(&json!({"move": {"sketch": [50.1, 20.0]}})).unwrap();
+        h.frames(2);
+        assert_eq!(super::current_snap_labels(), vec!["Ext"]);
+        h.step(&json!({"click": {"sketch": [50.1, 20.0]}})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+        let (_, on) = constraint_kinds(&h);
+        assert!(held_on_l1_at(&on, [-10.0, -10.0]), "first corner: {on:?}");
+        let second = on.iter().find(|(_, c)| c == "l2").map(|(p, _)| *p);
+        // Held where the click projects onto l2's line.
+        assert!(second.is_some_and(|p| (p.x - 50.02).abs() < 1e-3 && (p.y - 20.04).abs() < 1e-3), "second corner: {on:?}");
+    }
+
+    #[test]
+    fn a_circles_centre_on_a_lines_extension_stays_on_it() {
+        use serde_json::json;
+        let mut h = diagonal_line_harness();
+        h.step(&json!({"start": "sketch.circle.center"})).unwrap();
+        h.step(&json!({"move": {"sketch": [30.1, 29.9]}})).unwrap();
+        h.frames(2);
+        assert_eq!(super::current_snap_labels(), vec!["Ext"]);
+        h.step(&json!({"click": {"sketch": [30.1, 29.9]}})).unwrap();
+        h.step(&json!({"click": {"sketch": [34.0, 29.0]}})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+        let (_, on) = constraint_kinds(&h);
+        assert!(held_on_l1_at(&on, [30.0, 30.0]), "the centre is held on l1's line: {on:?}");
+    }
+
+    #[test]
+    fn a_lines_first_point_on_another_lines_extension_stays_on_it() {
+        use serde_json::json;
+        let mut h = diagonal_line_harness();
+        h.step(&json!({"start": "sketch.line"})).unwrap();
+        h.step(&json!({"move": {"sketch": [20.1, 19.9]}})).unwrap();
+        h.frames(2);
+        assert_eq!(super::current_snap_labels(), vec!["Ext"]);
+        h.step(&json!({"click": {"sketch": [20.1, 19.9]}})).unwrap();
+        // The end off every line and guide: only the start is held.
+        h.step(&json!({"click": {"sketch": [27.3, 41.9]}})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+        let (kinds, on) = constraint_kinds(&h);
+        assert_eq!(kinds, vec!["PointOnCurve"], "{kinds:?}");
+        assert!(held_on_l1_at(&on, [20.0, 20.0]), "the start is held on l1's line: {on:?}");
+    }
+
+    #[test]
+    fn a_slanted_lines_extension_takes_no_placed_point_unless_turned_on() {
+        // Both `sketch_extension_snap` and `sketch_align_points` as they ship: off.
+        use serde_json::json;
+        assert!(!crate::prefs::Prefs::default().sketch_extension_snap, "off by default");
+        // A sketch point beyond l1's end: no Ext guide, and the click holds it on nothing.
+        let mut h = diagonal_line_harness_with_default_prefs();
+        h.step(&json!({"start": "sketch.point"})).unwrap();
+        h.step(&json!({"move": {"sketch": [20.1, 19.9]}})).unwrap();
+        h.frames(2);
+        assert!(!super::current_snap_labels().contains(&"Ext"), "{:?}", super::current_snap_labels());
+        assert!(crate::inference::current().is_none());
+        h.step(&json!({"click": {"sketch": [20.1, 19.9]}})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+        let (kinds, on) = constraint_kinds(&h);
+        assert!(kinds.is_empty() && on.is_empty(), "{kinds:?} {on:?}");
+
+        // A rectangle's corners beyond l1's start and beyond a steeper l2's end: on neither line.
+        let mut h = diagonal_line_harness_with_default_prefs();
+        h.app.run("sketch.line", json!({"points": [[40, 0], [45, 10]], "infer": false, "connect": false})).unwrap();
+        h.settle();
+        h.step(&json!({"start": "sketch.rectangle.two_point"})).unwrap();
+        h.step(&json!({"move": {"sketch": [-10.1, -9.9]}})).unwrap();
+        h.frames(2);
+        assert!(!super::current_snap_labels().contains(&"Ext"), "{:?}", super::current_snap_labels());
+        h.step(&json!({"click": {"sketch": [-10.1, -9.9]}})).unwrap();
+        h.step(&json!({"move": {"sketch": [50.1, 20.0]}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"sketch": [50.1, 20.0]}})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+        let (kinds, on) = constraint_kinds(&h);
+        assert!(on.is_empty() && !kinds.iter().any(|k| k == "PointOnCurve"), "{kinds:?} {on:?}");
+
+        // The Line tool's first point there: free, as before (and its end, off every line, too).
+        let mut h = diagonal_line_harness_with_default_prefs();
+        assert!(!h.app.preferences.sketch_align_points, "point alignment off too");
+        h.step(&json!({"start": "sketch.line"})).unwrap();
+        h.step(&json!({"move": {"sketch": [20.1, 19.9]}})).unwrap();
+        h.frames(2);
+        assert!(!super::current_snap_labels().contains(&"Ext"), "{:?}", super::current_snap_labels());
+        h.step(&json!({"click": {"sketch": [20.1, 19.9]}})).unwrap();
+        h.step(&json!({"click": {"sketch": [27.3, 41.9]}})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+        let (kinds, on) = constraint_kinds(&h);
+        assert!(on.is_empty(), "{kinds:?} {on:?}");
+    }
+
+    #[test]
+    fn a_horizontal_or_vertical_lines_extension_is_left_to_point_alignment() {
+        use serde_json::json;
+        // A horizontal line, hovered beyond its end level with it; a vertical one, below it.
+        for (points, hover, axis) in [([[0, 10], [10, 10]], [25.0, 10.1], "H"), ([[10, 0], [10, 10]], [10.1, 25.0], "V")] {
+            for aligning in [true, false] {
+                let mut h = crate::scenario::Harness::new();
+                h.app.home.open = false;
+                h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+                h.app.run("sketch.line", json!({"points": points, "infer": false, "connect": false})).unwrap();
+                h.call("ui.view", json!({"view": "top"}));
+                h.settle();
+                h.app.preferences.sketch_align_points = aligning;
+                h.app.preferences.sketch_extension_snap = true;
+                h.step(&json!({"start": "sketch.point"})).unwrap();
+                h.step(&json!({"move": {"sketch": hover}})).unwrap();
+                h.frames(2);
+                let labels = super::current_snap_labels();
+                // On: lining up with the line's end keeps the point level or plumb with it. Off:
+                // nothing holds it, as before.
+                assert!(!labels.contains(&"Ext"), "{axis} {aligning}: {labels:?}");
+                assert_eq!(labels.contains(&axis), aligning, "{axis} {aligning}: {labels:?}");
+                h.step(&json!({"key": "Escape"})).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn the_line_tools_later_points_take_extensions_as_before_with_extension_snap_on() {
+        use serde_json::json;
+        let mut h = diagonal_line_harness();
+        // A horizontal line l2: the Line tool's end still takes its extension, unlike a placed point.
+        h.app.run("sketch.line", json!({"points": [[40, 0], [50, 0]], "infer": false, "connect": false})).unwrap();
+        h.settle();
+        h.step(&json!({"start": "sketch.line"})).unwrap();
+        h.step(&json!({"click": {"sketch": [60.0, 8.3]}})).unwrap();
+        h.step(&json!({"move": {"sketch": [30.0, 0.1]}})).unwrap();
+        h.frames(2);
+        assert!(super::current_snap_labels().contains(&"Ext"), "{:?}", super::current_snap_labels());
+        h.step(&json!({"click": {"sketch": [30.0, 0.1]}})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+        let (_, on) = constraint_kinds(&h);
+        assert!(on.iter().any(|(p, c)| c == "l2" && (p.x - 30.0).abs() < 1e-4 && p.y.abs() < 1e-4), "the end held on l2's line: {on:?}");
+        // A line drawn on from l1's end takes no extension of l1: it is not that line's extension.
+        h.step(&json!({"start": "sketch.line"})).unwrap();
+        h.step(&json!({"click": {"sketch": [10.0, 10.0]}})).unwrap();
+        h.step(&json!({"move": {"sketch": [20.1, 19.9]}})).unwrap();
+        h.frames(2);
+        assert!(!super::current_snap_labels().contains(&"Ext"), "{:?}", super::current_snap_labels());
+        h.step(&json!({"key": "Escape"})).unwrap();
+    }
+
+    #[test]
+    fn a_point_on_a_slanted_extension_lines_up_with_another_point_too() {
+        use serde_json::json;
+        use solidcraft_engine::geom::prelude::*;
+        let mut h = diagonal_line_harness();
+        h.app.preferences.sketch_align_points = true;
+        // A free point level with where l1's extension reaches y = 18.
+        h.app.run("sketch.point", json!({"point": [-5, 18]})).unwrap();
+        h.settle();
+        h.step(&json!({"start": "sketch.point"})).unwrap();
+        h.step(&json!({"move": {"sketch": [18.05, 17.98]}})).unwrap();
+        h.frames(2);
+        let labels = super::current_snap_labels();
+        assert!(labels.contains(&"Ext") && labels.contains(&"H"), "{labels:?}");
+        // The dashed guide ends where the point went, on both.
+        let i = crate::inference::current().expect("extension pending");
+        assert!(i.guide.1.dist(solidcore_record::Vec2::new(18.0, 18.0)) < 1e-6 && i.at.dist(i.guide.1) < 1e-12, "{i:?}");
+        assert_eq!(i.arg.as_deref(), Some(crate::inference::on_arg("l1", i.at).as_str()));
+        h.step(&json!({"click": {"sketch": [18.05, 17.98]}})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+        let (_, on) = constraint_kinds(&h);
+        assert!(held_on_l1_at(&on, [18.0, 18.0]), "held on l1 where it lined up: {on:?}");
+    }
+
+    #[test]
+    fn a_curve_across_a_slanted_extension_takes_the_point() {
+        use serde_json::json;
+        let mut h = diagonal_line_harness();
+        // l2 crosses l1's extension at [20, 20], away from its own midpoint.
+        h.app.run("sketch.line", json!({"points": [[20, 5], [20, 45]], "infer": false, "connect": false})).unwrap();
+        h.settle();
+        h.step(&json!({"start": "sketch.point"})).unwrap();
+        h.step(&json!({"move": {"sketch": [20.05, 19.9]}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"sketch": [20.05, 19.9]}})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+        // Held by its click on one curve: the one under it, not left free where the two meet.
+        let (kinds, on) = constraint_kinds(&h);
+        assert_eq!(kinds, vec!["PointOnCurve"], "{kinds:?} {on:?}");
+        assert_eq!(on[0].1, "l2", "{on:?}");
+    }
+
+    #[test]
+    fn a_click_that_places_no_held_point_takes_no_extension() {
+        use serde_json::json;
+        // A circle's radius click on l1's extension.
+        let mut h = diagonal_line_harness();
+        h.step(&json!({"start": "sketch.circle.center"})).unwrap();
+        h.step(&json!({"click": {"sketch": [30.3, -10.7]}})).unwrap();
+        h.step(&json!({"move": {"sketch": [20.1, 19.9]}})).unwrap();
+        h.frames(2);
+        assert!(!super::current_snap_labels().contains(&"Ext"), "{:?}", super::current_snap_labels());
+        h.step(&json!({"click": {"sketch": [20.1, 19.9]}})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+        let (kinds, on) = constraint_kinds(&h);
+        assert!(on.is_empty(), "{kinds:?} {on:?}");
+        // A 3-Point Arc's through point there, with its tangent snap on.
+        let mut h = diagonal_line_harness();
+        h.app.preferences.sketch_arc_tangent_snap = true;
+        h.step(&json!({"start": "sketch.arc.three_point"})).unwrap();
+        h.step(&json!({"click": {"sketch": [40.3, 0.3]}})).unwrap();
+        h.step(&json!({"click": {"sketch": [40.3, 20.7]}})).unwrap();
+        h.step(&json!({"move": {"sketch": [20.1, 19.9]}})).unwrap();
+        h.frames(2);
+        assert!(!super::current_snap_labels().contains(&"Ext"), "{:?}", super::current_snap_labels());
+        h.step(&json!({"click": {"sketch": [20.1, 19.9]}})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+        let (kinds, on) = constraint_kinds(&h);
+        assert!(!on.iter().any(|(_, c)| c == "l1"), "{kinds:?} {on:?}");
     }
 
     #[test]

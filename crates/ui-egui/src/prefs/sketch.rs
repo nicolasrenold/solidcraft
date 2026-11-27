@@ -70,6 +70,13 @@ fn snapping(app: &mut SolveApp, ui: &mut egui::Ui) {
                 );
                 check(
                     ui,
+                    "sketch_extension_snap",
+                    "prefs.sketch.extension_snap",
+                    Some("prefs.sketch.extension_snap_note"),
+                    &mut app.preferences.sketch_extension_snap,
+                );
+                check(
+                    ui,
                     "sketch_snap_to_visible_grid",
                     "prefs.sketch.snap_to_visible_grid",
                     Some("prefs.sketch_snap_to_visible_grid_note"),

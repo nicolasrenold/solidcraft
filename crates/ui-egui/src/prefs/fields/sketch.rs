@@ -126,6 +126,12 @@ macro_rules! sketch_preferences {
             sketch_cursor_coordinates: bool = true, PAGE_SKETCH;
             /// Where the view goes when a sketch ends (#7038). Keep (the default) leaves it as it is.
             sketch_exit_view: SketchExitView = SketchExitView::default(), PAGE_SKETCH;
+            /// A point a drawing tool keeps where it was snapped (a sketch point, a rectangle's corner, a
+            /// circle's centre, the Line tool's first point; `sketch_tools::holds_point_on_extension`)
+            /// snaps to a slanted line's extension, shown by the dashed Ext guide, and the click holds
+            /// it on that line. Off (the default): only the Line
+            /// tool's later points take a line's extension, as before.
+            sketch_extension_snap: bool = false, PAGE_SKETCH;
             /// A sketch started on a face of a body in another component than the active one activates
             /// that component first, so the sketch belongs to it (`sketch.create` `activate_part`,
             /// #10215). Off (the default): the sketch belongs to the active component, as before.

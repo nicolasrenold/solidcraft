@@ -1,0 +1,10 @@
+{
+  "en": {
+    "prefs.sketch.extension_snap": "Snap points to slanted line extensions",
+    "prefs.sketch.extension_snap_note": "Points, rectangle corners and centres snap to a slanted line's extension (the dashed Ext guide) and stay on that line."
+  },
+  "de": {
+    "prefs.sketch.extension_snap": "Punkte an Verlängerungen schräger Linien fangen",
+    "prefs.sketch.extension_snap_note": "Punkte, Rechteckecken und Mittelpunkte rasten auf der Verlängerung einer schrägen Linie ein (gestrichelte Ext-Hilfslinie) und bleiben auf dieser Linie."
+  }
+}

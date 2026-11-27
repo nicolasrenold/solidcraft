@@ -622,11 +622,31 @@ pub fn infer_line_direction(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Opti
 /// Point locus along the infinite extension of an existing line in `sk` beyond its ends, when
 /// drawing from `prev` toward `lp` within `tol`.
 pub fn infer_line_extension(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Option<LineInference> {
-    if !(prev.is_finite() && lp.is_finite() && tol.is_finite() && tol > 0.0) {
+    if !(prev.is_finite() && lp.is_finite() && tol.is_finite() && tol > 0.0) || (lp - prev).len() < tol * 2.0 {
         return None;
     }
-    let v = lp - prev;
-    if v.len() < tol * 2.0 {
+    extension_near(sk, Some(prev), lp, tol, false)
+}
+
+/// Point locus along the infinite extension of an existing slanted line in `sk` beyond its ends,
+/// for a point placed at `lp` within `tol` with no previous point to draw from (a tool's first
+/// click, a sketch point, a rectangle's corner, a circle's centre). Placing the point there keeps
+/// it on that line. Horizontal and vertical lines are left out before the nearest is chosen, so
+/// one never hides a slanted line's extension: lining up with their ends is point alignment's.
+pub fn infer_point_extension(sk: &Sketch, lp: Vec2, tol: f64) -> Option<LineInference> {
+    extension_near(sk, None, lp, tol, true)
+}
+
+/// How far from horizontal or vertical a line's unit direction must be (its smaller component,
+/// about 0.0006°) to count as slanted: a line the solver holds horizontal or vertical, or one
+/// brought onto the sketch plane, can be off by less.
+const SLANTED_MIN: f64 = 1e-5;
+
+/// The nearest line of `sk` whose extension beyond its ends passes within `tol` of `lp`, leaving
+/// out a line that ends at `prev` (a line drawn from there is not its extension), and with
+/// `slanted_only` every horizontal or vertical line.
+fn extension_near(sk: &Sketch, prev: Option<Vec2>, lp: Vec2, tol: f64, slanted_only: bool) -> Option<LineInference> {
+    if !(lp.is_finite() && tol.is_finite() && tol > 0.0) {
         return None;
     }
     let mut best: Option<LineInference> = None;
@@ -636,7 +656,10 @@ pub fn infer_line_extension(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Opti
         }
         let Some((a, b)) = line_ends(sk, i) else { continue };
         let Some(dir) = (b - a).normalized() else { continue };
-        let touches = a.dist(prev) < 1e-9 || b.dist(prev) < 1e-9;
+        if slanted_only && (dir.x.abs() < SLANTED_MIN || dir.y.abs() < SLANTED_MIN) {
+            continue;
+        }
+        let touches = prev.is_some_and(|prev| a.dist(prev) < 1e-9 || b.dist(prev) < 1e-9);
         let s = (lp - a).dot(dir);
         let len = a.dist(b);
         if !(-tol..=len + tol).contains(&s) {
@@ -899,5 +922,71 @@ mod intersection_snap_tests {
 
         assert!(infer_line_direction(&sk, v(f64::NAN, 0.0), v(10.0, 10.0), 0.5).is_none());
         assert!(infer_line_extension(&sk, v(0.0, 0.0), v(20.0, 20.0), 0.0).is_none());
+        // A line drawn on from l1's own end is not taken as its extension.
+        assert!(infer_line_extension(&sk, v(10.0, 10.0), v(20.1, 19.9), 0.5).is_none());
+    }
+
+    #[test]
+    fn a_point_with_nothing_drawn_before_it_infers_a_lines_extension() {
+        let mut sk = Sketch::new();
+        let _ = sk.add_line(v(0.0, 0.0), v(10.0, 10.0), None, None, Some("l1"));
+        let _ = sk.add_line(v(30.0, 0.0), v(35.0, 10.0), None, None, Some("l2"));
+        // Beyond either end of l1, on its line.
+        let after = infer_point_extension(&sk, v(20.1, 19.9), 0.5).expect("beyond l1's end");
+        assert_eq!((after.kind, after.curve.as_str()), (LineInferenceKind::Extension, "l1"));
+        assert!((after.at - v(20.0, 20.0)).len() < 1e-9);
+        assert_eq!(after.guide.0, v(10.0, 10.0));
+        assert!((after.guide.1 - v(20.0, 20.0)).len() < 1e-9);
+        let before = infer_point_extension(&sk, v(-8.1, -7.9), 0.5).expect("before l1's start");
+        assert_eq!(before.curve, "l1");
+        assert_eq!(before.guide.0, v(0.0, 0.0));
+        // Below l2's start, on its line.
+        let near = infer_point_extension(&sk, v(27.6, -5.0), 0.5).expect("below l2");
+        assert_eq!(near.curve, "l2");
+        // On a line itself (the On snap's business), or away from every line, there is none.
+        assert!(infer_point_extension(&sk, v(5.1, 4.9), 0.5).is_none());
+        assert!(infer_point_extension(&sk, v(25.0, 3.0), 0.5).is_none());
+        // Construction lines draw no guide; bad input gives nothing.
+        let mut construction = Sketch::new();
+        let c = construction.add_line(v(0.0, 0.0), v(10.0, 10.0), None, None, Some("c1")).unwrap();
+        construction.curves[c].construction = true;
+        assert!(infer_point_extension(&construction, v(20.0, 20.0), 0.5).is_none());
+        assert!(infer_point_extension(&sk, v(f64::NAN, 0.0), 0.5).is_none());
+        assert!(infer_point_extension(&sk, v(20.0, 20.0), 0.0).is_none());
+        assert!(infer_point_extension(&sk, v(20.0, 20.0), f64::INFINITY).is_none());
+    }
+
+    #[test]
+    fn a_placed_points_extension_leaves_out_horizontal_vertical_and_nearly_so_lines() {
+        let mut sk = Sketch::new();
+        let _ = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, Some("h"));
+        let _ = sk.add_line(v(50.0, 0.0), v(50.0, 10.0), None, None, Some("v"));
+        // Off level by a slope of 1e-7, as a line the solver holds horizontal can be.
+        let _ = sk.add_line(v(0.0, 40.0), v(10.0, 40.0 + 1e-6), None, None, Some("nearly"));
+        assert!(infer_point_extension(&sk, v(25.0, 0.1), 0.5).is_none(), "horizontal");
+        assert!(infer_point_extension(&sk, v(50.1, 25.0), 0.5).is_none(), "vertical");
+        assert!(infer_point_extension(&sk, v(25.0, 40.1), 0.5).is_none(), "nearly horizontal");
+        // A line drawn from a point still takes them: the Line tool's own inference is unchanged.
+        assert_eq!(infer_line_extension(&sk, v(30.0, 5.0), v(25.0, 0.1), 0.5).map(|i| i.curve), Some("h".to_string()));
+        assert_eq!(infer_line_extension(&sk, v(40.0, 30.0), v(50.1, 25.0), 0.5).map(|i| i.curve), Some("v".to_string()));
+        // A slant of 0.01° is still a slanted line.
+        let mut slight = Sketch::new();
+        let d = 0.01f64.to_radians();
+        let _ = slight.add_line(v(0.0, 0.0), v(10.0 * d.cos(), 10.0 * d.sin()), None, None, Some("s"));
+        assert_eq!(infer_point_extension(&slight, v(25.0, 25.0 * d.tan() + 0.1), 0.5).map(|i| i.curve), Some("s".to_string()));
+    }
+
+    #[test]
+    fn a_nearer_horizontal_line_does_not_hide_a_slanted_lines_extension() {
+        let mut sk = Sketch::new();
+        // l1's extension beyond its end crosses y = 0 at (20, 0), where h's extension runs too.
+        let _ = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, Some("h"));
+        let _ = sk.add_line(v(10.0, -10.0), v(15.0, -5.0), None, None, Some("l1"));
+        // Nearer h's extension (0.01 off) than l1's (about 0.06 off), both within the tolerance.
+        let lp = v(20.1, 0.01);
+        assert_eq!(infer_line_extension(&sk, v(40.0, 30.0), lp, 0.5).map(|i| i.curve), Some("h".to_string()), "the nearer");
+        let i = infer_point_extension(&sk, lp, 0.5).expect("l1's extension");
+        assert_eq!(i.curve, "l1");
+        assert_eq!(i.guide.0, v(15.0, -5.0));
     }
 }

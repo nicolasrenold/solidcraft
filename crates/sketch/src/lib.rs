@@ -205,6 +205,7 @@ pub use shape::curves_tangent_within;
 pub use shape::find_tangent_drag;
 pub use shape::infer_line_direction;
 pub use shape::infer_line_extension;
+pub use shape::infer_point_extension;
 pub use shape::intersect_curve_with_line;
 pub use shape::intersect_extension_ray;
 pub use shape::intersect_infinite_lines;

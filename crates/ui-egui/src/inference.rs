@@ -2,7 +2,9 @@
 //! cursor snaps to directions and places taken from the existing geometry (parallel or
 //! perpendicular to a line, on the extension of a line, tangent to a circle or arc, or through
 //! the centre of a circle or arc). A dashed guide and a label show it; placing the point adds
-//! the matching constraint.
+//! the matching constraint. With `sketch_extension_snap` on, the extension of a slanted line is
+//! also offered to every other point a drawing tool places (a first click, a sketch point, a
+//! corner, a centre): the point is kept on that line.
 
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
@@ -366,6 +368,23 @@ pub fn extension(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Option<Inferenc
     keep(solidcraft_engine::sketch::infer_line_extension(sk, prev, lp, tol).map(from_sketch_line_inference))
 }
 
+/// The extension of an existing slanted line beyond its ends, for a point placed with no line
+/// drawn to it (a tool's first click, a sketch point, a corner, a centre). Its point argument is
+/// the `on:<line>:x,y` snap (`on_arg`), so the click keeps the point on that line, as a click on
+/// the line itself does.
+pub fn point_extension(sk: &Sketch, lp: Vec2, tol: f64) -> Option<Inference> {
+    keep(solidcraft_engine::sketch::infer_point_extension(sk, lp, tol).map(|i| {
+        let mut i = from_sketch_line_inference(i);
+        i.arg = Some(on_arg(&i.curve, i.at));
+        i
+    }))
+}
+
+/// The snap argument of a point held on `curve` at `at`.
+pub(crate) fn on_arg(curve: &str, at: Vec2) -> String {
+    format!("on:{curve}:{},{}", at.x, at.y)
+}
+
 /// Directions and places from lines: parallel or perpendicular to a line (from `prev`), or on
 /// the extension of a line beyond its ends.
 pub fn lines(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Option<Inference> {
@@ -385,7 +404,9 @@ pub fn lines(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Option<Inference> {
 pub fn commit(app: &mut SolveApp, line: &str, end: Vec2, end_arg: Option<&str>) {
     let items = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
     for i in items {
-        if i.at.dist(end) >= 1e-9 {
+        // A placed point's extension carries its own `on:<line>` point argument: the click's snap
+        // already kept it, and it is never the segment's end's to add again.
+        if i.at.dist(end) >= 1e-9 || (i.kind == Kind::Extension && i.arg.is_some()) {
             continue;
         }
         // The endpoint is the circle's centre: the line already ends on that point.
@@ -408,12 +429,16 @@ pub fn commit(app: &mut SolveApp, line: &str, end: Vec2, end_arg: Option<&str>) 
     }
 }
 
-/// The dashed guides of all active inferences (while the Line tool is active).
+/// The dashed guides of all active inferences: the Line tool's and the 3-Point Arc's, and, with
+/// `sketch_extension_snap` on, a slanted line's extension that a point another drawing tool
+/// keeps where it was snapped takes (`sketch_tools::holds_point_on_extension`).
 pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    if app.tool.as_ref().is_none_or(|t| !matches!(t.cmd, "sketch.line" | "sketch.arc.three_point")) {
+    let Some(tool) = app.tool.as_ref() else { return };
+    let any = matches!(tool.cmd, "sketch.line" | "sketch.arc.three_point");
+    if !any && !(app.preferences.sketch_extension_snap && crate::sketch_tools::holds_point_on_extension(tool)) {
         return;
     }
-    let items = all();
+    let items: Vec<Inference> = all().into_iter().filter(|i| any || i.kind == Kind::Extension).collect();
     if items.is_empty() {
         return;
     }
@@ -1103,6 +1128,62 @@ mod tests {
         }
         assert!(has_target_curve, "target curve highlight stroke was not painted");
         assert!(has_center_fill && has_center_ring, "center inference highlight dot was not painted");
+    }
+
+    #[test]
+    fn a_sketch_points_extension_guide_is_drawn_only_with_extension_snap_on() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        app.session.execute("sketch.line", &json!({"points": [[0, 0], [10, 10]], "infer": false, "connect": false})).unwrap();
+        app.cam.yaw = 0.0;
+        app.cam.pitch = std::f64::consts::FRAC_PI_2;
+        app.cam.distance = 80.0;
+        app.tool = crate::tools::Tool::for_command("sketch.point");
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let proj = crate::viewport::projection(&app, rect);
+        let shapes = |app: &SolveApp| {
+            set_pending(Inference {
+                kind: Kind::Extension,
+                curve: "l1".into(),
+                at: Vec2::new(20.0, 20.0),
+                dist: 0.0,
+                guide: (Vec2::new(10.0, 10.0), Vec2::new(20.0, 20.0)),
+                arg: Some(on_arg("l1", Vec2::new(20.0, 20.0))),
+            });
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                let painter = ui.ctx().layer_painter(egui::LayerId::background());
+                show(app, &painter, &proj);
+            });
+            output.textures_delta.clear();
+            clear();
+            output.shapes.len()
+        };
+        assert_eq!(shapes(&app), 0, "off (the default): a sketch point's tool draws no guide");
+        app.preferences.sketch_extension_snap = true;
+        assert!(shapes(&app) > 0, "on: the dashed guide is drawn");
+        // A click that places no held point (a circle's radius) draws none either.
+        app.tool = crate::tools::Tool::for_command("sketch.circle.center");
+        if let Some(t) = app.tool.as_mut() {
+            t.pts.push((Vec2::new(30.0, -10.0), None));
+        }
+        assert_eq!(shapes(&app), 0, "a circle's radius click");
+    }
+
+    #[test]
+    fn a_point_extension_carries_the_on_snap_of_its_line() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        app.run("sketch.line", json!({"points":[[0,0],[10,10]], "infer": false, "connect": false})).unwrap();
+        let st = crate::open_meshing::session_world(&app.session);
+        let sk = &st.sketch(app.session.active_sketch.unwrap()).unwrap().sketch;
+        let i = point_extension(sk, Vec2::new(20.1, 19.9), 0.5).expect("beyond l1's end");
+        assert_eq!((i.kind.clone(), i.curve.as_str()), (Kind::Extension, "l1"));
+        assert_eq!(i.arg.as_deref(), Some(on_arg("l1", i.at).as_str()));
+        assert_eq!(current(), Some(i), "kept as the pending inference");
+        assert!(point_extension(sk, Vec2::new(20.0, 5.0), 0.5).is_none());
+        assert_eq!(current(), None);
+        assert_eq!(on_arg("l3", Vec2::new(1.5, -2.0)), "on:l3:1.5,-2");
     }
 
     #[test]
